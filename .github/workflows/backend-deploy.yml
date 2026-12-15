@@ -142,10 +142,8 @@ jobs:
           slack-client-secret: ${{ secrets.SLACK_CLIENT_SECRET }}
           slack-signing-secret: ${{ secrets.SLACK_SIGNING_SECRET }}
           slack-redirect-uri: ${{ secrets.SLACK_REDIRECT_URI }}
-          # Falls back to the old secret name so the rename does not have to happen in the
-          # same moment as this merge. Drop the fallback once TOKEN_ENCRYPTION_KEY is set.
-          token-encryption-key: ${{ secrets.TOKEN_ENCRYPTION_KEY || secrets.SLACK_TOKEN_ENCRYPTION_KEY }}
-          # Only while the key is being rotated. Unset, the app keeps writing under the key above.
+          # The only encryption key the server gets. TOKEN_ENCRYPTION_KEY, the v1 key it
+          # replaced, is no longer passed: nothing is stored under it.
           token-encryption-key-v2: ${{ secrets.TOKEN_ENCRYPTION_KEY_V2 }}
 
           # Same project token the frontend bundle carries, so both halves of proke land in one

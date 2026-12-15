@@ -36,20 +36,22 @@ interface EnvConfig {
   };
   crypto: {
     /**
-     * Guards every third-party token at rest: the Slack bot token and, for every user, the
-     * GitHub user-to-server token that proke asks GitHub with on that person's behalf.
+     * The v1 key: reads values stamped `v1.`, and is what writes use when no v2 key is set.
      *
-     * Not Slack-specific, and deliberately no longer named as if it were - see
-     * readTokenEncryptionKey. It is not the same thing as auth.stateSigningSecret: this one
-     * encrypts and can be reversed, that one only signs.
+     * Production no longer has one. Its key was rotated out in December 2026 - every stored
+     * value was rewritten under v2 - and the deploy stopped passing it. It stays readable here
+     * for local setups that set only this, and so the next rotation has the same shape: a v3
+     * key arrives, v2 becomes the one kept for reading until nothing is stamped with it.
+     *
+     * Either key guards every third-party token at rest: the Slack bot and refresh tokens and,
+     * for every user, the GitHub user-to-server token proke asks GitHub with on their behalf.
+     * Not the same thing as auth.stateSigningSecret: this encrypts and can be reversed, that
+     * only signs.
      */
     tokenEncryptionKey: string;
     /**
-     * The key replacing tokenEncryptionKey, while a rotation is under way. Empty otherwise.
-     *
-     * Set, every value is written under it and stamped v2, and tokenEncryptionKey is left to
-     * read what was written before. Optional on purpose, unlike the key above: the code that
-     * reads both ships before this exists, and absent it behaves exactly as it did.
+     * The v2 key, and the one every value is written under once it is set (stamped `v2.`).
+     * Required in production - see assertProductionEnv.
      */
     tokenEncryptionKeyV2: string;
   };
@@ -259,13 +261,15 @@ export function assertProductionEnv(): void {
     DEVELOPMENT_SECRETS.stateSigningSecret,
   );
 
-  // Unconditional, and that is the whole point of the name it now has. This key encrypts every
-  // user's GitHub token as well as the Slack bot token, so grouping it with the Slack checks
-  // below meant a deploy with Slack half-configured started anyway and wrote every GitHub token
-  // under the key printed in this file.
+  // Unconditional. This key encrypts every user's GitHub token as well as the Slack tokens, so
+  // grouping it with the Slack checks below once meant a deploy with Slack half-configured
+  // started anyway and wrote every GitHub token under the key printed in this file.
+  //
+  // The v2 key, since the December 2026 rotation. Without it, writes would fall back to v1 -
+  // whose key production no longer has, and which would otherwise be the development default.
   requiredSecret(
-    'TOKEN_ENCRYPTION_KEY',
-    readTokenEncryptionKey(),
+    'TOKEN_ENCRYPTION_KEY_V2',
+    process.env.TOKEN_ENCRYPTION_KEY_V2 ?? '',
     DEVELOPMENT_SECRETS.tokenEncryptionKey,
   );
 
@@ -315,24 +319,15 @@ export function isAnalyticsConfigured(): boolean {
 }
 
 /**
- * The data-at-rest key, under either name.
+ * The v1 key. Empty when unset, so getEnvConfig decides what absence means: the development
+ * default, which only a local run ever writes with - production requires the v2 key, and with
+ * it set nothing is written under v1.
  *
- * It was called SLACK_TOKEN_ENCRYPTION_KEY when Slack was the only thing it protected. It now
- * also encrypts every user's GitHub token, and the Slack-shaped name is what made it look like
- * a Slack concern - which is how its production check ended up inside `if (isSlackConfigured())`
- * and let a Slack-less deploy write GitHub tokens under a public key.
- *
- * Both names are read so the rename does not have to be simultaneous with the secret being
- * renamed in the deploy. Changing which value wins here would make every stored token
- * undecryptable, so the old name must keep working until it is gone everywhere.
- *
- * TODO: delete the SLACK_TOKEN_ENCRYPTION_KEY fallback once the deploy secret is renamed.
- *
- * Returns an empty string when neither is set, so the caller decides what absence means -
- * getEnvConfig falls back to the development default, assertProductionEnv refuses to start.
+ * It used to fall back to SLACK_TOKEN_ENCRYPTION_KEY, the name from when Slack was the only
+ * thing it protected. That name is gone, along with the key it held.
  */
 function readTokenEncryptionKey(): string {
-  return process.env.TOKEN_ENCRYPTION_KEY ?? process.env.SLACK_TOKEN_ENCRYPTION_KEY ?? '';
+  return process.env.TOKEN_ENCRYPTION_KEY ?? '';
 }
 
 /**
