@@ -90,20 +90,35 @@ describe('Credential rotation', () => {
       expect(nock.isDone()).toBe(true);
     });
 
-    it('only counts on a dry run, and asks GitHub nothing', async () => {
-      // given - no GitHub mock, so a call would be refused by nock
-      await users().insertOne({ _id: 'ada' as any, githubAccessToken: cipher.encrypt('gho_ada') });
+    /** GitHub's check-a-token, which a dry run asks instead of resetting. */
+    const mockCheck = (token: string, status: number) =>
+      nock('https://api.github.com')
+        .post(`/applications/${GITHUB.clientId}/token`, { access_token: token })
+        .basicAuth({ user: GITHUB.clientId, pass: GITHUB.clientSecret })
+        .reply(status, status === 200 ? { token } : { message: 'Not Found' });
+
+    it('only checks on a dry run, and resets nothing', async () => {
+      // given - checks mocked, and no reset: one would be refused by nock
+      await users().insertMany([
+        { _id: 'ada' as any, githubAccessToken: cipher.encrypt('gho_ada') },
+        { _id: 'ben' as any, githubAccessToken: cipher.encrypt('gho_dead') },
+      ]);
+      mockCheck('gho_ada', 200);
+      mockCheck('gho_dead', 404);
 
       // when
       const tally = await resetGithubTokens(db, cipher, GITHUB, dryRun);
 
       // then
-      expect(tally).toEqual({ 'would reset': 1 });
+      expect(tally).toEqual({ 'would reset': 1, 'would skip (GitHub answered 404)': 1 });
       expect(await storedToken('ada')).toEqual('gho_ada');
+      expect(await storedToken('ben')).toEqual('gho_dead');
+      expect(nock.isDone()).toBe(true);
     });
 
-    it('clears a token GitHub no longer knows, as a 401 would', async () => {
-      // given
+    it('leaves a token GitHub does not know exactly as it is', async () => {
+      // given - a 404 is also what wrong app credentials get, for every token alike; clearing on
+      // it would sign everybody out over a typo
       await users().insertOne({ _id: 'ada' as any, githubAccessToken: cipher.encrypt('gho_dead') });
       mockReset('gho_dead', [404, { message: 'Not Found' }]);
 
@@ -111,8 +126,8 @@ describe('Credential rotation', () => {
       const tally = await resetGithubTokens(db, cipher, GITHUB, apply);
 
       // then
-      expect(tally).toEqual({ 'already dead, cleared': 1 });
-      expect((await users().findOne({ _id: 'ada' as any }))?.githubAccessToken).toBeUndefined();
+      expect(tally).toEqual({ 'unknown to GitHub, left as it is': 1 });
+      expect(await storedToken('ada')).toEqual('gho_dead');
     });
 
     it('keeps a sign-in that landed meanwhile, and revokes the orphaned successor', async () => {
@@ -165,6 +180,24 @@ describe('Credential rotation', () => {
       // then - not revoked, and nobody has to sign in again
       expect(tally).toEqual({ reset: 1 });
       expect(await storedToken('ada')).toEqual('gho_ada_2');
+    });
+
+    it('keeps a successor whose write landed even though the driver reported it failed', async () => {
+      // given - the first write to users commits, and then the connection drops before the
+      // answer arrives; the retry finds the row already changed and misses its own condition
+      await users().insertOne({ _id: 'ada' as any, githubAccessToken: cipher.encrypt('gho_ada') });
+      mockReset('gho_ada', [200, { token: 'gho_ada_2' }]);
+      const revoke = nock('https://api.github.com')
+        .delete(`/applications/${GITHUB.clientId}/token`)
+        .reply(204);
+
+      // when
+      const tally = await resetGithubTokens(flakyAfterFirstWrite(db, USERS), cipher, GITHUB, apply);
+
+      // then - not revoked: it is the token on file
+      expect(tally).toEqual({ reset: 1 });
+      expect(await storedToken('ada')).toEqual('gho_ada_2');
+      expect(revoke.isDone()).toBe(false);
     });
 
     it('leaves a row alone when GitHub fails, and says which', async () => {
@@ -297,6 +330,27 @@ describe('Credential rotation', () => {
     });
   });
 
+  describe('status', () => {
+    it('counts revoked workspaces too, since the old key can only go once nothing is under it', async () => {
+      // given
+      await workspaces().insertMany([
+        { teamId: 'T0LIVE', botToken: cipher.encrypt('xoxb-live'), revokedAt: null },
+        { teamId: 'T0GONE', botToken: cipher.encrypt('xoxb-gone'), revokedAt: new Date() },
+      ]);
+
+      // when
+      const tally = await status(db, cipher);
+
+      // then
+      expect(tally).toEqual({
+        'slack bot token v1': 2,
+        'slack workspace long-lived': 1,
+        'slack workspace revoked': 1,
+        'writes go out as v1': 1,
+      });
+    });
+  });
+
   describe('reencrypt', () => {
     it('does nothing until there is a newer key to move to', async () => {
       // given
@@ -360,4 +414,41 @@ function restore(name: string, value: string | undefined): void {
   } else {
     process.env[name] = value;
   }
+}
+
+/**
+ * The database, except that the first updateOne on one collection commits and then throws - a
+ * connection lost between the write and its acknowledgement.
+ */
+function flakyAfterFirstWrite(db: mongo.Db, collectionName: string): mongo.Db {
+  let thrown = false;
+
+  return new Proxy(db, {
+    get(target, property) {
+      if (property !== 'collection') {
+        const value = (target as any)[property];
+        return typeof value === 'function' ? value.bind(target) : value;
+      }
+
+      return (name: string) => {
+        const collection = target.collection(name);
+
+        return new Proxy(collection, {
+          get(inner, innerProperty) {
+            const value = (inner as any)[innerProperty];
+
+            if (innerProperty === 'updateOne' && name === collectionName && !thrown) {
+              return async (...args: any[]) => {
+                thrown = true;
+                await (inner.updateOne as any)(...args);
+                throw new Error('connection reset after the write');
+              };
+            }
+
+            return typeof value === 'function' ? value.bind(inner) : value;
+          },
+        });
+      };
+    },
+  });
 }

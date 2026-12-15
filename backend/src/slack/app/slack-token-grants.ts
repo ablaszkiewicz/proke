@@ -1,5 +1,6 @@
 const ACCESS_URL = 'https://slack.com/api/oauth.v2.access';
 const EXCHANGE_URL = 'https://slack.com/api/oauth.v2.exchange';
+const GRANT_TIMEOUT_MS = 15_000;
 
 /**
  * A bot token under Slack's token rotation: good for twelve hours, and renewed with the refresh
@@ -84,6 +85,10 @@ async function requestGrant(url: string, params: Record<string, string>): Promis
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: new URLSearchParams(params).toString(),
+    // Every poke into the workspace waits on a refresh in flight, so a Slack that hangs must
+    // not hold them for the minutes Node would otherwise give it. A refresh that times out
+    // leaves the current token in use, and the next read tries again.
+    signal: AbortSignal.timeout(GRANT_TIMEOUT_MS),
   });
 
   const data = await response.json().catch(() => null);

@@ -78,9 +78,32 @@ export class TokenCipherService {
    *
    * Which is what lets the code that reads both ship before the key exists. Deployed without
    * TOKEN_ENCRYPTION_KEY_V2, nothing changes; the next deploy that has it starts writing v2.
+   *
+   * A second key that is the first one over again would stamp v2 on values the old key can
+   * still open, and the rotation would look finished with nothing changed - so writes stay on
+   * v1 then, with an error in the log. Writes only: reads always use the key their stamp names,
+   * so setting the two keys equal at any point never makes a stored value unreadable.
    */
   public writeVersion(): TokenKeyVersion {
-    return this.configuredKey('v2') ? 'v2' : 'v1';
+    const { tokenEncryptionKey, tokenEncryptionKeyV2 } = getEnvConfig().crypto;
+
+    if (!tokenEncryptionKeyV2) {
+      return 'v1';
+    }
+
+    if (tokenEncryptionKeyV2 === tokenEncryptionKey) {
+      if (!this.warnedUnusableV2) {
+        this.warnedUnusableV2 = true;
+        this.logger.error(
+          'TOKEN_ENCRYPTION_KEY_V2 is the same as TOKEN_ENCRYPTION_KEY, so it would rotate ' +
+            'nothing. Tokens are still written under v1.',
+        );
+      }
+
+      return 'v1';
+    }
+
+    return 'v2';
   }
 
   /**
@@ -94,27 +117,7 @@ export class TokenCipherService {
   private configuredKey(version: TokenKeyVersion): string {
     const { tokenEncryptionKey, tokenEncryptionKeyV2 } = getEnvConfig().crypto;
 
-    if (version === 'v1') {
-      return tokenEncryptionKey;
-    }
-
-    // A second key that is the first one would stamp v2 on values the old key can still open,
-    // and the rotation would look finished without anything having changed. Ignored with a
-    // warning rather than refused: writing v1 is exactly as safe as before, while refusing to
-    // start would take proke down over a rotation that has not really begun.
-    if (tokenEncryptionKeyV2 && tokenEncryptionKeyV2 === tokenEncryptionKey) {
-      if (!this.warnedUnusableV2) {
-        this.warnedUnusableV2 = true;
-        this.logger.error(
-          'TOKEN_ENCRYPTION_KEY_V2 is the same as TOKEN_ENCRYPTION_KEY, so it would rotate ' +
-            'nothing. Ignoring it: tokens are still written under v1.',
-        );
-      }
-
-      return '';
-    }
-
-    return tokenEncryptionKeyV2;
+    return version === 'v1' ? tokenEncryptionKey : tokenEncryptionKeyV2;
   }
 
   /**

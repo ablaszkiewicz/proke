@@ -31,9 +31,15 @@ export interface GithubAppCredentials {
 }
 
 export interface StepOptions {
-  /** Off, a step only counts what it would do. Nothing is written and nobody is called. */
+  /**
+   * Off, a step only reports what it would do and writes nothing. github-tokens still asks
+   * GitHub to check each token - read-only on GitHub's side - so the preview proves the app's
+   * credentials work before anything is reset.
+   */
   apply: boolean;
   log: (line: string) => void;
+  /** Between two calls to GitHub or Slack. GitHub answers 422 to an endpoint called too fast. */
+  pauseMs?: number;
 }
 
 /** How many rows each outcome had - the whole of what a step reports. */
@@ -58,17 +64,22 @@ export async function status(db: mongo.Db, cipher: TokenCipherService): Promise<
     count(`github token ${versionLabel(user.githubAccessToken)}`);
   }
 
+  // Every row, revoked ones included: the old key can only go once nothing anywhere is under it.
   for await (const workspace of db
     .collection(WORKSPACES)
-    .find(
-      { revokedAt: null },
-      { projection: { botToken: 1, botRefreshToken: 1, botTokenExpiresAt: 1 } },
-    )) {
-    count(`slack bot token ${versionLabel(workspace.botToken)}`);
-    count(workspace.botRefreshToken ? 'slack workspace rotating' : 'slack workspace long-lived');
+    .find({}, { projection: { botToken: 1, botRefreshToken: 1, revokedAt: 1 } })) {
+    if (workspace.botToken) {
+      count(`slack bot token ${versionLabel(workspace.botToken)}`);
+    }
 
     if (workspace.botRefreshToken) {
       count(`slack refresh token ${versionLabel(workspace.botRefreshToken)}`);
+    }
+
+    if (workspace.revokedAt) {
+      count('slack workspace revoked');
+    } else {
+      count(workspace.botRefreshToken ? 'slack workspace rotating' : 'slack workspace long-lived');
     }
   }
 
@@ -82,10 +93,11 @@ export async function status(db: mongo.Db, cipher: TokenCipherService): Promise<
  * the person does nothing, the old token stops working the moment GitHub answers, and the new
  * one is stored straight away.
  *
- * A token GitHub no longer recognises is cleared, as the server would clear it on its next 401 -
- * that person was already being asked to reconnect. A row whose token changed while GitHub was
- * answering keeps its new token, and the successor of the old one is revoked rather than left
- * live and unrecorded.
+ * A token GitHub does not recognise is left exactly as it is. GitHub answers 404 both for a dead
+ * token and for wrong app credentials, and clearing on that answer would sign everybody out over
+ * a typo in GH_APP_CLIENT_SECRET. A dead token is cleared by the server the next time it is
+ * refused, as it always was. A row whose token changed while GitHub was answering keeps its new
+ * token, and the successor of the old one is revoked rather than left live and unrecorded.
  */
 export async function resetGithubTokens(
   db: mongo.Db,
@@ -101,24 +113,24 @@ export async function resetGithubTokens(
     .find({ githubAccessToken: { $nin: [null, ''] } }, { projection: { githubAccessToken: 1 } })
     .toArray();
 
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const stored: string = row.githubAccessToken;
 
+    if (index > 0) {
+      await pause(options);
+    }
+
     if (!options.apply) {
-      count('would reset');
+      // GitHub's check-a-token: changes nothing, and fails the same way a reset would.
+      const check = await githubTokenRequest('POST', credentials, cipher.decrypt(stored));
+      count(check.ok ? 'would reset' : `would skip (GitHub answered ${check.status})`);
       continue;
     }
 
     const response = await githubTokenRequest('PATCH', credentials, cipher.decrypt(stored));
 
     if (response.status === 404) {
-      // GitHub does not know this token: revoked by the person, or expired. Exactly what the
-      // server does on a 401, and conditional for the same reason.
-      const cleared = await users.updateOne(
-        { _id: row._id, githubAccessToken: stored },
-        { $unset: { githubAccessToken: '' } },
-      );
-      count(cleared.modifiedCount ? 'already dead, cleared' : 'already dead, replaced meanwhile');
+      count('unknown to GitHub, left as it is');
       continue;
     }
 
@@ -151,17 +163,28 @@ export async function resetGithubTokens(
       );
     }
 
-    if (written === 'failed') {
-      // The old token is already dead and the new one could not be stored. Said loudly and by
-      // id, because that person will have to sign in again and nothing else will say why.
-      options.log(
-        `user ${row._id}: reset, but the new token could not be stored - they must sign in again`,
-      );
-      count('reset but not stored');
-      continue;
-    }
+    if (written === 'failed' || written.modifiedCount === 0) {
+      // Before concluding anything, ask the row. A write the driver reported as failed may still
+      // have landed, and the retry of a write that landed misses its own condition - either way
+      // the successor can be on file already, and revoking it then would sign this person out.
+      const onFile = await tokenOnFile(users, cipher, row._id);
 
-    if (written.modifiedCount === 0) {
+      if (onFile === successor) {
+        count('reset');
+        continue;
+      }
+
+      if (written === 'failed' || onFile === UNKNOWN) {
+        // Not stored, or cannot tell. Left live rather than revoked: an unrecorded token does
+        // no harm, while revoking one that did land would. Said loudly and by id, because if it
+        // really was not stored, that person will have to sign in again.
+        options.log(
+          `user ${row._id}: reset, but the new token may not be stored - check this user`,
+        );
+        count('reset but not confirmed stored');
+        continue;
+      }
+
       // Somebody signed in while GitHub was answering, and that token is newer than anything
       // here. It wins; the successor of the old token is revoked rather than left live.
       await githubTokenRequest('DELETE', credentials, successor);
@@ -202,12 +225,16 @@ export async function exchangeSlackTokens(
     )
     .toArray();
 
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     const stored: string = row.botToken;
 
     if (!options.apply) {
       count('would exchange');
       continue;
+    }
+
+    if (index > 0) {
+      await pause(options);
     }
 
     let grant: Awaited<ReturnType<typeof exchangeSlackBotToken>>;
@@ -235,9 +262,23 @@ export async function exchangeSlackTokens(
     );
 
     if (written === 'failed' || written.modifiedCount === 0) {
+      // A write reported failed may have landed, and the retry of one that did misses its own
+      // condition - so ask the row before reporting.
+      const onFile = await workspaces
+        .findOne({ _id: row._id }, { projection: { botRefreshToken: 1 } })
+        .then((current) => current?.botRefreshToken && cipher.decrypt(current.botRefreshToken))
+        .catch(() => undefined);
+
+      if (onFile === grant.botRefreshToken) {
+        count('exchanged');
+        continue;
+      }
+
       // Reinstalled or revoked meanwhile, or the write would not go through. Either way the
-      // long-lived token is untouched and still works - nothing will refresh the dropped grant,
-      // so nothing retires it. Running this again exchanges whatever is there now.
+      // long-lived token on file is untouched and still works - nothing will ever refresh the
+      // dropped grant, so nothing retires it. Slack will not exchange the same token twice, so
+      // a workspace counted here stays on its long-lived token until it is reinstalled.
+      options.log(`workspace ${row.teamId}: exchanged, but the grant was not stored`);
       count(written === 'failed' ? 'exchanged but not stored' : 'replaced meanwhile');
       continue;
     }
@@ -308,9 +349,25 @@ export async function reencrypt(
   return tally;
 }
 
-/** GitHub's per-token endpoints for an app: PATCH resets one, DELETE revokes one. */
+const UNKNOWN = Symbol('unknown');
+
+/** The GitHub token on a user row right now, decrypted - or UNKNOWN when it cannot be read. */
+async function tokenOnFile(
+  users: mongo.Collection,
+  cipher: TokenCipherService,
+  id: unknown,
+): Promise<string | undefined | typeof UNKNOWN> {
+  try {
+    const row = await users.findOne({ _id: id as any }, { projection: { githubAccessToken: 1 } });
+    return row?.githubAccessToken ? cipher.decrypt(row.githubAccessToken) : undefined;
+  } catch {
+    return UNKNOWN;
+  }
+}
+
+/** GitHub's per-token endpoints for an app: POST checks one, PATCH resets it, DELETE revokes it. */
 function githubTokenRequest(
-  method: 'PATCH' | 'DELETE',
+  method: 'POST' | 'PATCH' | 'DELETE',
   credentials: GithubAppCredentials,
   accessToken: string,
 ): Promise<Response> {
@@ -348,6 +405,10 @@ async function retryWrite(
   }
 
   return 'failed';
+}
+
+function pause(options: StepOptions): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, options.pauseMs ?? 0));
 }
 
 function versionLabel(value: string): TokenKeyVersion | 'not encrypted' {

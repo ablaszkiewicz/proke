@@ -14,7 +14,9 @@ import { Tally, exchangeSlackTokens, reencrypt, resetGithubTokens, status } from
  *   slack-exchange  trades long-lived Slack bot tokens for rotating ones
  *   reencrypt       writes any token still under the old key again under the new one
  *
- * Without --apply a step only counts what it would do. Every step is safe to run again.
+ * Without --apply a step writes nothing and only reports what it would do; github-tokens
+ * still asks GitHub to check each token, which changes nothing there either. Every step is safe
+ * to run again.
  *
  * Inside the container, not on a laptop or a CI runner, because that is the one place the keys
  * and client secrets already are - nothing has to be copied anywhere for this to run.
@@ -32,7 +34,7 @@ async function main(): Promise<void> {
   const apply = flags.includes('--apply');
   const config = getEnvConfig();
   const cipher = new TokenCipherService();
-  const options = { apply, log: (line: string) => console.log(line) };
+  const options = { apply, log: (line: string) => console.log(line), pauseMs: 250 };
 
   const connection = await createConnection(config.mongo.url, {
     serverSelectionTimeoutMS: 10_000,

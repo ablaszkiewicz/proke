@@ -769,6 +769,100 @@ describe('Slack delivery', () => {
       expect(outcomes).toEqual(['sent', 'sent', 'sent']);
       expect(refresh.isDone()).toBe(true);
     });
+
+    /** A refresh that answers only after `meanwhile` has changed the row under it. */
+    const mockRefreshRacing = (meanwhile: () => Promise<unknown>) =>
+      nock('https://slack.com')
+        .post('/api/oauth.v2.access')
+        .reply(function (_uri, _body, callback) {
+          meanwhile().then(
+            () => callback(null, [200, renewed]),
+            (error) => callback(error, [500]),
+          );
+        });
+
+    it('keeps a reinstall that landed while the token was being renewed', async () => {
+      // given - somebody reinstalls proke while Slack is answering the refresh
+      const { user } = await setupRotating(5 * 60_000);
+      mockRefreshRacing(() =>
+        bootstrap.models.slackWorkspaceModel.updateOne(
+          { teamId: TEAM_ID },
+          {
+            $set: {
+              botToken: 'xoxe.xoxb-reinstalled',
+              botRefreshToken: 'xoxe-reinstall-refresh',
+              botTokenExpiresAt: new Date(Date.now() + 12 * 3600_000),
+            },
+          },
+        ),
+      );
+      const post = mockPostWith('xoxe.xoxb-reinstalled');
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then - the reinstall's tokens are newer than the grant, and are what stays
+      expect(outcome).toEqual('sent');
+      expect(post.isDone()).toBe(true);
+      const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
+      expect(workspace?.botRefreshToken).toEqual('xoxe-reinstall-refresh');
+    });
+
+    it('stores the renewal although the row was re-encrypted meanwhile', async () => {
+      // given - the rotation's reencrypt step rewrites the same refresh token under a new key
+      const { user } = await setupRotating(5 * 60_000);
+      mockRefreshRacing(() =>
+        bootstrap.models.slackWorkspaceModel.updateOne(
+          { teamId: TEAM_ID },
+          { $set: { botRefreshToken: cipher().encrypt('xoxe-1-refresh') } },
+        ),
+      );
+      const post = mockPostWith('xoxe.xoxb-renewed');
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then - the same refresh token in other ciphertext is no reason to drop the grant
+      expect(outcome).toEqual('sent');
+      expect(post.isDone()).toBe(true);
+      const workspace = await bootstrap.models.slackWorkspaceModel
+        .findOne({ teamId: TEAM_ID })
+        .lean<any>()
+        .exec();
+      expect(cipher().decrypt(workspace.botRefreshToken)).toEqual('xoxe-2-refresh');
+    });
+
+    it('asks for a reinstall once the token has run out and Slack will not renew it', async () => {
+      // given - expired, and the refresh token refused for good
+      const { user } = await setupRotating(-60_000);
+      mockRefresh({ ok: false, error: 'invalid_refresh_token' });
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then - revoked, so the dashboard offers the reinstall; the links stay for when it comes
+      expect(outcome).toEqual('workspace-missing');
+      const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
+      expect(workspace?.revokedAt).toBeTruthy();
+      expect(await bootstrap.models.slackLinkModel.countDocuments()).toEqual(1);
+    });
+
+    it('does not give up on an expired token over a refresh that merely failed', async () => {
+      // given - expired, and Slack unreachable rather than saying no
+      const { user } = await setupRotating(-60_000);
+      nock('https://slack.com').post('/api/oauth.v2.access').reply(503);
+      nock('https://slack.com')
+        .post('/api/chat.postMessage')
+        .reply(200, { ok: false, error: 'token_expired' });
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then - this poke fails, the workspace does not
+      expect(outcome).toEqual('failed');
+      const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
+      expect(workspace?.revokedAt).toBeFalsy();
+    });
   });
 
   describe('from a GitHub webhook', () => {

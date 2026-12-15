@@ -3,6 +3,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model } from 'mongoose';
 import { TokenCipherService } from '../../../shared/crypto/token-cipher.service';
 import { SlackOAuthService } from '../../app/slack-oauth.service';
+import { SlackTokenGrant, SlackTokenGrantError } from '../../app/slack-token-grants';
 import { SlackWorkspaceEntity } from '../core/entities/slack-workspace.entity';
 import {
   SlackWorkspaceNormalized,
@@ -20,6 +21,9 @@ const REFRESH_MARGIN_MS = 30 * 60_000;
 
 /** Writing a grant is retried this many times: Slack has spent the refresh token by then. */
 const STORE_ATTEMPTS = 3;
+
+/** What Slack answers for a refresh token that will never work again. */
+const DEAD_REFRESH_CODES = ['invalid_refresh_token', 'token_revoked'];
 
 @Injectable()
 export class SlackWorkspaceReadService {
@@ -103,23 +107,27 @@ export class SlackWorkspaceReadService {
    * until it expires - the margin above is what makes that true - and the next read tries again.
    */
   private async refresh(workspace: SlackWorkspaceEntity): Promise<void> {
-    let grant: Awaited<ReturnType<SlackOAuthService['refreshBotToken']>>;
+    const spent = this.tokenCipher.decrypt(workspace.botRefreshToken as string);
+    let grant: SlackTokenGrant;
 
     try {
-      grant = await this.oauthService.refreshBotToken(
-        this.tokenCipher.decrypt(workspace.botRefreshToken as string),
-      );
+      grant = await this.oauthService.refreshBotToken(spent);
     } catch (error) {
-      this.logger.warn(
-        `Could not renew the Slack token for ${workspace.teamId} (${error}); ` +
-          `using the current one until ${workspace.botTokenExpiresAt?.toISOString()}`,
-      );
+      await this.refreshRefused(workspace, error);
       return;
     }
 
     for (let attempt = 1; attempt <= STORE_ATTEMPTS; attempt++) {
       try {
-        await this.workspaceWriteService.storeGrant(workspace.teamId, grant);
+        const outcome = await this.workspaceWriteService.storeGrant(workspace.teamId, spent, grant);
+
+        if (outcome === 'superseded') {
+          this.logger.log(
+            `Slack workspace ${workspace.teamId} was reinstalled while its token was being ` +
+              'renewed; keeping the reinstall',
+          );
+        }
+
         return;
       } catch (error) {
         if (attempt === STORE_ATTEMPTS) {
@@ -133,6 +141,39 @@ export class SlackWorkspaceReadService {
         }
       }
     }
+  }
+
+  /**
+   * A refresh Slack said no to. Mostly nothing to do: the current token carries on, and the next
+   * read asks again.
+   *
+   * Except once the current token has run out and Slack has refused the refresh token itself.
+   * Nothing will make that workspace work again short of a reinstall, and left alone it would
+   * fail every poke quietly while the dashboard still showed it connected. Marked revoked
+   * instead - links kept, as for any revoked workspace - so the dashboard offers the reinstall
+   * that brings it back.
+   */
+  private async refreshRefused(workspace: SlackWorkspaceEntity, error: unknown): Promise<void> {
+    const expired = (workspace.botTokenExpiresAt?.getTime() ?? 0) <= Date.now();
+    const deadGrant =
+      error instanceof SlackTokenGrantError && DEAD_REFRESH_CODES.includes(error.code);
+
+    if (expired && deadGrant) {
+      const marked = await this.workspaceWriteService
+        .markRevokedIfStill(workspace.teamId, this.tokenCipher.decrypt(workspace.botToken))
+        .catch(() => false);
+
+      this.logger.error(
+        `Slack refused to renew the expired token for ${workspace.teamId} (${error}); ` +
+          (marked ? 'marked it revoked - reinstall proke there' : 'it was replaced meanwhile'),
+      );
+      return;
+    }
+
+    this.logger.warn(
+      `Could not renew the Slack token for ${workspace.teamId} (${error}); ` +
+        `using the current one until ${workspace.botTokenExpiresAt?.toISOString()}`,
+    );
   }
 }
 

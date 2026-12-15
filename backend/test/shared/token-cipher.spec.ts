@@ -95,6 +95,18 @@ describe('TokenCipherService', () => {
     expect(stored).toMatch(/^v1\./);
   });
 
+  it('still reads v2 when the old key is set to the new one, so no slip strands a token', () => {
+    // given - v2 values on file, then TOKEN_ENCRYPTION_KEY overwritten with the new key
+    keys(OLD_KEY, NEW_KEY);
+    const stored = new TokenCipherService().encrypt('gho_after');
+    keys(NEW_KEY, NEW_KEY);
+    const cipher = new TokenCipherService();
+
+    // then - writes fall back to v1, and what is on file opens as before
+    expect(cipher.decrypt(stored)).toEqual('gho_after');
+    expect(cipher.writeVersion()).toEqual('v1');
+  });
+
   it('passes through a value that was never encrypted, and calls it stale', () => {
     // given
     keys(OLD_KEY, NEW_KEY);

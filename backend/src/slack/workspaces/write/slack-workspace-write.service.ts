@@ -57,25 +57,55 @@ export class SlackWorkspaceWriteService {
   }
 
   /**
-   * A renewed rotating token, stored over the one it replaces.
+   * A renewed rotating token, stored over the one it replaces - as long as the refresh token
+   * that paid for it is still the one on file.
    *
-   * Unconditional, and that is deliberate: Slack has already spent the refresh token that paid
-   * for this grant, so whatever is on the row now is worth less than what is in hand. Losing this
-   * write is the one way a rotating workspace ends up needing a reinstall.
+   * Compared by value, not by stored ciphertext, so a rotation re-encrypting the row in between
+   * does not count as a change. If the row now holds some other refresh token, a reinstall got
+   * there first and its tokens are newer than this grant: 'superseded', and nothing is written.
+   * A row already holding this grant - a write that landed although its acknowledgement was lost,
+   * then retried - counts as stored.
    */
-  public async storeGrant(teamId: string, grant: SlackTokenGrant): Promise<void> {
-    await this.workspaceModel
-      .updateOne(
-        { teamId },
-        {
-          $set: {
-            botToken: this.tokenCipher.encrypt(grant.botToken),
-            botRefreshToken: this.tokenCipher.encrypt(grant.botRefreshToken),
-            botTokenExpiresAt: grant.expiresAt,
+  public async storeGrant(
+    teamId: string,
+    spentRefreshToken: string,
+    grant: SlackTokenGrant,
+  ): Promise<'stored' | 'superseded'> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const row = await this.workspaceModel
+        .findOne({ teamId }, { botRefreshToken: 1 })
+        .lean<Pick<SlackWorkspaceEntity, 'botRefreshToken'>>()
+        .exec();
+      const onFile = row?.botRefreshToken ? this.tokenCipher.decrypt(row.botRefreshToken) : '';
+
+      if (onFile === grant.botRefreshToken) {
+        return 'stored';
+      }
+
+      if (onFile !== spentRefreshToken) {
+        return 'superseded';
+      }
+
+      const result = await this.workspaceModel
+        .updateOne(
+          { teamId, botRefreshToken: row?.botRefreshToken },
+          {
+            $set: {
+              botToken: this.tokenCipher.encrypt(grant.botToken),
+              botRefreshToken: this.tokenCipher.encrypt(grant.botRefreshToken),
+              botTokenExpiresAt: grant.expiresAt,
+            },
           },
-        },
-      )
-      .exec();
+        )
+        .exec();
+
+      if (result.modifiedCount > 0) {
+        return 'stored';
+      }
+      // The ciphertext changed under the write - re-encrypted, most likely. Read it again.
+    }
+
+    throw new Error('the stored refresh token kept changing under the write');
   }
 
   /**
