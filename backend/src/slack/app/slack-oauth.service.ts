@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { MetricsService } from '../../analytics/metrics.service';
 import { getEnvConfig } from '../../shared/configs/env-configs';
+import { SlackTokenGrant, refreshSlackBotToken, rotationOf } from './slack-token-grants';
 
 const AUTHORIZE_URL = 'https://slack.com/oauth/v2/authorize';
 const ACCESS_URL = 'https://slack.com/api/oauth.v2.access';
@@ -19,6 +20,12 @@ export interface SlackOAuthResult {
   botToken?: string;
   botUserId?: string;
   botScopes?: string;
+  /**
+   * Only when the app has token rotation on: then botToken lasts twelve hours and this renews
+   * it. Absent, botToken is long-lived.
+   */
+  botRefreshToken?: string;
+  botTokenExpiresAt?: Date;
   slackUserId?: string;
   /** Short-lived, used once to read the identity and then dropped rather than stored. */
   userToken?: string;
@@ -91,9 +98,34 @@ export class SlackOAuthService {
       botToken: data.access_token,
       botUserId: data.bot_user_id,
       botScopes: data.scope,
+      ...rotationOf(data),
       slackUserId: data.authed_user?.id,
       userToken: data.authed_user?.access_token,
     };
+  }
+
+  /**
+   * The next twelve hours of a rotating bot token. Throws SlackTokenGrantError when Slack says
+   * no, and whatever fetch throws when Slack cannot be reached.
+   */
+  public async refreshBotToken(refreshToken: string): Promise<SlackTokenGrant> {
+    const { clientId, clientSecret } = getEnvConfig().slack;
+    const startedAt = Date.now();
+    let outcome: 'ok' | 'error' = 'error';
+
+    try {
+      const grant = await refreshSlackBotToken({ clientId, clientSecret }, refreshToken);
+      outcome = 'ok';
+
+      return grant;
+    } finally {
+      // Same endpoint as the install exchange, so the same label: a refresh is an oauth.v2.access
+      // call like any other, and a separate series would split one endpoint's health in two.
+      this.metrics.duration('proke.slack.request.duration', Date.now() - startedAt, {
+        method: 'oauth.access',
+        outcome,
+      });
+    }
   }
 
   private buildUrl(options: {

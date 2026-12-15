@@ -100,12 +100,35 @@ export class UserWriteService {
    * Used when GitHub rejects a stored token. update() cannot express this - it skips falsy
    * values by design - and without it a token GitHub has already refused is presented again on
    * every connections page load, forever.
+   *
+   * Clears `rejectedToken` and nothing else, and answers whether it did. A token can be replaced
+   * between being read and being refused - a new login stores one, and a rotation resets every
+   * one of them - and a 401 for the old token arriving after that must not erase the new one.
+   * That is somebody's working connection, and losing it means asking them to sign in again.
+   *
+   * The write is conditional on the exact ciphertext read here, so a replacement landing
+   * between this read and this write still wins.
    */
-  public async clearGithubAccessToken(userId: string): Promise<void> {
-    await this.userModel.updateOne(
-      { _id: new Types.ObjectId(userId) },
+  public async clearGithubAccessToken(userId: string, rejectedToken: string): Promise<boolean> {
+    const _id = new Types.ObjectId(userId);
+    const stored = await this.userModel
+      .findOne({ _id }, { githubAccessToken: 1 })
+      .lean<Pick<UserEntity, 'githubAccessToken'>>()
+      .exec();
+
+    if (
+      !stored?.githubAccessToken ||
+      this.tokenCipher.decrypt(stored.githubAccessToken) !== rejectedToken
+    ) {
+      return false;
+    }
+
+    const result = await this.userModel.updateOne(
+      { _id, githubAccessToken: stored.githubAccessToken },
       { $unset: { githubAccessToken: '' } },
     );
+
+    return result.modifiedCount > 0;
   }
 
   /**

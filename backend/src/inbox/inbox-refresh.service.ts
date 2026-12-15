@@ -76,10 +76,20 @@ export class InboxRefreshService {
       // The user revoked proke on GitHub's side. Their proke session is fine, so this must not
       // become a 401 - the dashboard reads that as "you are signed out". Drop the dead token so
       // it is not presented again on every sweep, and report the one thing they can fix.
-      this.logger.warn(`GitHub rejected the stored token for user ${userId}; clearing it`);
-      await this.userWriteService.clearGithubAccessToken(userId);
+      if (await this.userWriteService.clearGithubAccessToken(userId, accessToken)) {
+        this.logger.warn(`GitHub rejected the stored token for user ${userId}; cleared it`);
 
-      return { ok: false, reason: 'no-token' };
+        return { ok: false, reason: 'no-token' };
+      }
+
+      // Or it was replaced while this was in flight - a fresh login, or a rotation resetting it -
+      // and the token on file now is one GitHub has not been asked about. Not "reconnect", then:
+      // a refresh that could not run this time, which the next one will, with the new token.
+      this.logger.log(
+        `GitHub rejected a token user ${userId} has since replaced; keeping the new one`,
+      );
+
+      return { ok: false, reason: 'github-unavailable' };
     }
 
     if (!inbox) {

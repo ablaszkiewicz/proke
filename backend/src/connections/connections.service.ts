@@ -77,7 +77,15 @@ export class ConnectionsService {
     private readonly analytics: AnalyticsService,
   ) {}
 
-  public async readForUser(userId: string): Promise<ConnectionsResponse> {
+  /**
+   * `retryReplacedToken` is for the one case below where the token was swapped mid-request: the
+   * page is read again, once, with the token that replaced it. Once, because a second swap in
+   * the same instant is not a race any more but something to report.
+   */
+  public async readForUser(
+    userId: string,
+    retryReplacedToken = true,
+  ): Promise<ConnectionsResponse> {
     const user = await this.userReadService.readByIdOrThrow(userId);
 
     if (!user.githubAccessToken) {
@@ -96,10 +104,19 @@ export class ConnectionsService {
       // A dead GitHub token is not a dead proke session, and answering 401 here is what made the
       // dashboard sign the user out. Drop the token so it is not presented again on every load,
       // and hand back an empty page that says what actually needs fixing.
-      this.logger.warn(`GitHub rejected the stored token for user ${userId}; clearing it`);
-      await this.userWriteService.clearGithubAccessToken(userId);
+      if (await this.userWriteService.clearGithubAccessToken(userId, user.githubAccessToken)) {
+        this.logger.warn(`GitHub rejected the stored token for user ${userId}; cleared it`);
 
-      return { connections: [], installUrl: buildInstallUrl(), githubReauthRequired: true };
+        return { connections: [], installUrl: buildInstallUrl(), githubReauthRequired: true };
+      }
+
+      // Not cleared: it was replaced while GitHub was saying no to it - a new login, or a
+      // rotation resetting it. The replacement has not been tried, so try it.
+      if (retryReplacedToken) {
+        return this.readForUser(userId, false);
+      }
+
+      throw error;
     }
 
     const [subscriptions, mirrored] = await Promise.all([
@@ -485,12 +502,21 @@ export class ConnectionsService {
         throw error;
       }
 
-      this.logger.warn(`GitHub rejected the stored token for user ${userId}; clearing it`);
-      await this.userWriteService.clearGithubAccessToken(userId);
+      if (await this.userWriteService.clearGithubAccessToken(userId, accessToken)) {
+        this.logger.warn(`GitHub rejected the stored token for user ${userId}; cleared it`);
 
+        throw new ConnectionRefusal(
+          'GitHub no longer accepts your authorization. Sign in with GitHub again to reconnect.',
+          'github_token_rejected',
+        );
+      }
+
+      // Replaced mid-request. Refused rather than retried here: the callers go on to make more
+      // GitHub calls with the token they read, so a retry would only move the failure along.
+      // Doing it again picks up the new token from the start.
       throw new ConnectionRefusal(
-        'GitHub no longer accepts your authorization. Sign in with GitHub again to reconnect.',
-        'github_token_rejected',
+        'Your GitHub authorization was renewed while this was running. Try again.',
+        'github_token_replaced',
       );
     }
   }

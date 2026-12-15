@@ -3,6 +3,7 @@ import { MetricsService } from '../../analytics/metrics.service';
 import { InMemoryCacheService } from '../../shared/cache/in-memory-cache.service';
 import { githubFetch } from '../../shared/http/github-fetch';
 import { UserNormalized } from '../../user/core/entities/user.interface';
+import { UserReadService } from '../../user/read/user-read.service';
 
 /**
  * Long enough that a busy thread costs one call rather than one per comment, short enough that
@@ -10,6 +11,9 @@ import { UserNormalized } from '../../user/core/entities/user.interface';
  * wrong are mild and self-correcting; neither is worth asking GitHub on every event.
  */
 const ANSWER_TTL_MS = 5 * 60_000;
+
+/** GitHub refused the token itself - a 401, as opposed to a 404 about the repository. */
+const REJECTED = 'rejected';
 
 /**
  * Whether a particular person can see a particular repository - asked with *their* token, which
@@ -27,6 +31,7 @@ export class GithubRepositoryAccessDataService {
   constructor(
     private readonly cache: InMemoryCacheService,
     private readonly metrics: MetricsService,
+    private readonly userReadService: UserReadService,
   ) {}
 
   /**
@@ -52,11 +57,44 @@ export class GithubRepositoryAccessDataService {
     return this.cache.wrap<boolean | null>(
       `github:repo-access:${user.id}:${repositoryFullName.toLowerCase()}`,
       (answer) => (answer === null ? 0 : ANSWER_TTL_MS),
-      () => this.read(accessToken, repositoryFullName),
+      () => this.ask(user.id, accessToken, repositoryFullName),
     );
   }
 
-  private async read(accessToken: string, repositoryFullName: string): Promise<boolean | null> {
+  /**
+   * The answer, asked again once with the token on file now when GitHub refused the one this
+   * event was routed with. A token is replaced under a running request when somebody signs in
+   * again, and when the credential rotation resets every one of them - GitHub retires the old
+   * token the moment it issues the new one. Without the second ask, a poke that happened to be
+   * in flight at that instant would be dropped as unverifiable.
+   */
+  private async ask(
+    userId: string,
+    accessToken: string,
+    repositoryFullName: string,
+  ): Promise<boolean | null> {
+    const answer = await this.read(accessToken, repositoryFullName);
+
+    if (answer !== REJECTED) {
+      return answer;
+    }
+
+    const current = (await this.userReadService.readById(userId))?.githubAccessToken;
+
+    if (!current || current === accessToken) {
+      this.logger.warn(`Could not establish access to ${repositoryFullName} (401)`);
+      return null;
+    }
+
+    const retried = await this.read(current, repositoryFullName);
+
+    return retried === REJECTED ? null : retried;
+  }
+
+  private async read(
+    accessToken: string,
+    repositoryFullName: string,
+  ): Promise<boolean | null | typeof REJECTED> {
     const [owner, name, ...rest] = repositoryFullName.split('/');
 
     if (!owner || !name || rest.length > 0) {
@@ -92,6 +130,10 @@ export class GithubRepositoryAccessDataService {
     // two apart would itself leak which private repositories exist.
     if (response.status === 404) {
       return false;
+    }
+
+    if (response.status === 401) {
+      return REJECTED;
     }
 
     this.logger.warn(`Could not establish access to ${repositoryFullName} (${response.status})`);

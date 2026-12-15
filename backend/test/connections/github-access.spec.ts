@@ -121,6 +121,84 @@ describe('Connections - GitHub access', () => {
       expect(response.body.message).toContain('Sign in with GitHub again');
     });
 
+    /**
+     * GitHub refuses the token this request read, because it was replaced while the request
+     * was in flight - a sign-in, or the rotation resetting it. Replays the refusal with the
+     * replacement landing first.
+     */
+    const mockReplacedMidRequest = (userId: string) =>
+      nock('https://api.github.com')
+        .get('/user/installations')
+        .query(true)
+        .matchHeader('authorization', 'Bearer gho_token')
+        .reply(function (_uri, _body, callback) {
+          bootstrap.services.userWriteService
+            .update({ id: userId, githubAccessToken: 'gho_renewed' })
+            .then(
+              () => callback(null, [401, { message: 'Bad credentials' }]),
+              (error) => callback(error, [500]),
+            );
+        });
+
+    it('keeps a token that replaced the refused one, and reads again with it', async () => {
+      // given
+      const { user, token } = await setupUser();
+      mockReplacedMidRequest(user.id);
+      nock('https://api.github.com')
+        .get('/user/installations')
+        .query(true)
+        .matchHeader('authorization', 'Bearer gho_renewed')
+        .reply(200, { total_count: 1, installations: [installation(5150)] });
+      mockViewerAccess();
+
+      // when
+      const response = await request(server())
+        .get('/connections')
+        .set('authorization', `Bearer ${token}`);
+
+      // then - no re-auth asked of somebody whose authorization is fine
+      expect(response.status).toEqual(200);
+      expect(response.body.githubReauthRequired).toBeUndefined();
+      expect(response.body.connections).toHaveLength(1);
+
+      const stored = await bootstrap.services.userReadService.readByIdOrThrow(user.id);
+      expect(stored.githubAccessToken).toEqual('gho_renewed');
+    });
+
+    it('refuses a subscribe that raced a renewal without clearing anything', async () => {
+      // given
+      const { user, token } = await setupUser();
+      mockReplacedMidRequest(user.id);
+
+      // when
+      const response = await request(server())
+        .post('/connections/5150/subscription')
+        .set('authorization', `Bearer ${token}`);
+
+      // then - try again, rather than sign in again
+      expect(response.status).toEqual(403);
+      expect(response.body.message).toContain('Try again');
+
+      const stored = await bootstrap.services.userReadService.readByIdOrThrow(user.id);
+      expect(stored.githubAccessToken).toEqual('gho_renewed');
+    });
+
+    it('clears only the token that was refused', async () => {
+      // given
+      const { user } = await setupUser();
+      const users = bootstrap.services.userWriteService;
+
+      // when - a refusal of some other token, then of the one on file
+      const otherCleared = await users.clearGithubAccessToken(user.id, 'gho_someone_else');
+      const ownCleared = await users.clearGithubAccessToken(user.id, 'gho_token');
+
+      // then
+      expect(otherCleared).toBe(false);
+      expect(ownCleared).toBe(true);
+      const stored = await bootstrap.services.userReadService.readByIdOrThrow(user.id);
+      expect(stored.githubAccessToken).toBeUndefined();
+    });
+
     it('says nothing about re-auth on a healthy read', async () => {
       // given
       nock('https://api.github.com')

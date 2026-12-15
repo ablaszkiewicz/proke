@@ -2294,6 +2294,46 @@ describe('Webhooks (github)', () => {
       await expectNoPoke();
     });
 
+    it('asks again with the token that replaced one GitHub just refused', async () => {
+      // given - the credential rotation resets ada's token after this event read the old one:
+      // GitHub refuses the old token, and the one on file by then is the new one
+      const user = await setupMember('ablaszkiewicz');
+      nock('https://api.github.com')
+        .get('/repos/acme/secret')
+        .matchHeader('authorization', 'Bearer gho_token')
+        .reply(function (_uri, _body, callback) {
+          bootstrap.services.userWriteService
+            .update({ id: user.id, githubAccessToken: 'gho_renewed' })
+            .then(
+              () => callback(null, [401, { message: 'Bad credentials' }]),
+              (error) => callback(error, [500]),
+            );
+        });
+      const retried = nock('https://api.github.com')
+        .get('/repos/acme/secret')
+        .matchHeader('authorization', 'Bearer gho_renewed')
+        .reply(200, {});
+
+      // when
+      await send('issue_comment', privateCommentPayload('cc @ablaszkiewicz'));
+
+      // then - delivered, rather than dropped as unverifiable
+      expect(await firstNotification()).toMatchObject({ repositoryFullName: 'acme/secret' });
+      expect(retried.isDone()).toBe(true);
+    });
+
+    it('drops the poke when GitHub refuses the only token there is', async () => {
+      // given
+      await setupMember('ablaszkiewicz');
+      nock('https://api.github.com').get('/repos/acme/secret').reply(401, {});
+
+      // when
+      await send('issue_comment', privateCommentPayload('cc @ablaszkiewicz'));
+
+      // then
+      await expectNoPoke();
+    });
+
     it('does not re-ask GitHub for every comment on the same thread', async () => {
       // given - one interceptor, so a second call would go unmatched
       await setupMember('ablaszkiewicz');
