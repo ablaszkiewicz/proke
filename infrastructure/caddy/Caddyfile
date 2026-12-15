@@ -1,9 +1,8 @@
-# Reverse proxy + automatic HTTPS (Let's Encrypt) for everything served from this VPS: the proke backend and
-# the Gardener game server (github.com/ablaszkiewicz/gardener-game).
+# Reverse proxy + automatic HTTPS (Let's Encrypt) for the proke backend.
 #
 # Deployed to the VPS by .github/workflows/caddy-deploy.yml. Caddy runs with --network host, so it binds host :80
 # and :443 - :80 is what Let's Encrypt hits for the ACME challenge, :443 is where TLS is terminated - and reaches
-# each backend on a localhost port its container publishes on loopback only.
+# the backend on the localhost port its container publishes on loopback only.
 #
 # Every host here must be DNS-only in Cloudflare (grey cloud). Proxied, the challenge lands on Cloudflare's edge
 # instead of this box and the certificate never issues.
@@ -14,13 +13,26 @@
 }
 
 backend.proke.dev {
-	reverse_proxy localhost:48211
-}
+	reverse_proxy localhost:48211 {
+		# A backend deploy removes the old container before it starts the new one, and Node takes a couple of
+		# seconds more to listen. Without the lines below, whatever arrives in that window gets a 502 - and GitHub
+		# never redelivers a failed webhook, so a poke sent then is simply lost.
+		#
+		# The health check is what covers the Node half. Docker's port forwarder accepts on 48211 as soon as the
+		# container starts, before anything inside is listening, and drops the connection after. To Caddy that is
+		# a request that got through and failed, which it will not retry for a POST. Polling marks the backend
+		# down instead, and a request with no healthy backend waits rather than failing.
+		#
+		# /docs because it is public, cheap and answers only once Nest is up. Swagger mounts it before Nest's
+		# middleware, so these checks stay out of the request metrics. Removing /docs takes the backend down with
+		# it: move health_uri first.
+		health_uri /docs
+		health_interval 1s
+		health_timeout 2s
 
-# Gardener: HTTP API and the /ws WebSocket gateway, from one container (gardener-game's
-# .github/workflows/deploy.yml runs it on 127.0.0.1:47350). reverse_proxy passes WebSocket upgrades through as
-# they are. A redeploy of Caddy drops every live match, so push changes here when nobody is playing.
-# backend.garden-wars.io is the new name; the old one stays until the client's VITE_SERVER_URL points at the new.
-backend.garden-wars.io, backend.garden-wars.ablaszkiewicz.pl {
-	reverse_proxy localhost:47350
+		# How long a request waits for the backend to come back, and how often it looks. Comfortably longer than a
+		# deploy's gap of a few seconds; past it, a backend that is really down still answers 502 rather than hang.
+		lb_try_duration 15s
+		lb_try_interval 250ms
+	}
 }
