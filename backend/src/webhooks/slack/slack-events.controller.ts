@@ -12,8 +12,14 @@ import { ApiExcludeController } from '@nestjs/swagger';
 import { Request } from 'express';
 import { AnalyticsService } from '../../analytics/analytics.service';
 import { Public } from '../../auth/core/decorators/is-public';
+import {
+  SLACK_DEAD_WORKSPACE_CODES,
+  SlackApiError,
+  SlackApiService,
+} from '../../slack/app/slack-api.service';
 import { SlackSignatureService } from '../../slack/app/slack-signature.service';
 import { SlackLinkWriteService } from '../../slack/links/write/slack-link-write.service';
+import { SlackWorkspaceReadService } from '../../slack/workspaces/read/slack-workspace-read.service';
 import { SlackWorkspaceWriteService } from '../../slack/workspaces/write/slack-workspace-write.service';
 
 /**
@@ -35,6 +41,8 @@ export class SlackEventsController {
 
   constructor(
     private readonly signatureService: SlackSignatureService,
+    private readonly slackApiService: SlackApiService,
+    private readonly workspaceReadService: SlackWorkspaceReadService,
     private readonly workspaceWriteService: SlackWorkspaceWriteService,
     private readonly linkWriteService: SlackLinkWriteService,
     private readonly analytics: AnalyticsService,
@@ -87,6 +95,14 @@ export class SlackEventsController {
       return;
     }
 
+    if (type === 'tokens_revoked' && (await this.currentBotTokenWorks(teamId))) {
+      this.logger.log(
+        `Slack workspace ${teamId} sent tokens_revoked (${tokens}), but its current bot token ` +
+          'still works; ignoring it',
+      );
+      return;
+    }
+
     this.logger.warn(`Slack workspace ${teamId} sent ${type} (${tokens}); dropping its links`);
 
     // Keyed on the workspace, not a person, and deliberately without one: this is one event
@@ -124,5 +140,31 @@ export class SlackEventsController {
     const botTokens = payload?.event?.tokens?.bot;
 
     return Array.isArray(botTokens) && botTokens.length > 0;
+  }
+
+  /**
+   * Asked before a `tokens_revoked` is believed, because the event does not say *which* bot
+   * token died - and once a workspace is on token rotation, the one it names may be an old one.
+   * The long-lived token is retired at the first refresh after the switch, and twelve-hour tokens
+   * are replaced as a matter of course. Acting on news about a token proke no longer uses would
+   * delete every link in a working workspace.
+   *
+   * Only a definite answer counts as dead. Anything else - Slack unreachable, an unexpected
+   * error - leaves the workspace alone: a workspace that really is gone is still found by the
+   * next poke into it, while links deleted on a guess are gone for good.
+   */
+  private async currentBotTokenWorks(teamId: string): Promise<boolean> {
+    const workspace = await this.workspaceReadService.readLiveWithToken(teamId);
+
+    if (!workspace) {
+      return false;
+    }
+
+    try {
+      await this.slackApiService.authTest(workspace.botToken);
+      return true;
+    } catch (error) {
+      return !(error instanceof SlackApiError && SLACK_DEAD_WORKSPACE_CODES.includes(error.code));
+    }
   }
 }

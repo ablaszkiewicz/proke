@@ -56,6 +56,10 @@ inputs:
     required: true
   token-encryption-key:
     required: true
+  # The key replacing token-encryption-key while a rotation is under way, and empty otherwise -
+  # which the app treats as "no rotation", so a deploy without the secret changes nothing.
+  token-encryption-key-v2:
+    required: false
 
   # Analytics. Optional, unlike everything above: the app boots and works without it, and a
   # deploy that has lost the key should not be a deploy that has lost notifications. It logs a
@@ -107,6 +111,7 @@ runs:
           -e SLACK_SIGNING_SECRET="${{ inputs.slack-signing-secret }}" \
           -e SLACK_REDIRECT_URI="${{ inputs.slack-redirect-uri }}" \
           -e TOKEN_ENCRYPTION_KEY="${{ inputs.token-encryption-key }}" \
+          -e TOKEN_ENCRYPTION_KEY_V2="${{ inputs.token-encryption-key-v2 }}" \
           -e POSTHOG_API_KEY="${{ inputs.posthog-api-key }}" \
           -e POSTHOG_HOST="${{ inputs.posthog-host }}" \
           ${{ inputs.image-name }}

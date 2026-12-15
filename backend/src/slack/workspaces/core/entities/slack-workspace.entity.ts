@@ -31,6 +31,16 @@ export class SlackWorkspaceEntity {
   @Prop()
   botToken: string;
 
+  // Present once the workspace is on Slack's token rotation: botToken then lasts twelve hours,
+  // and this renews it. Encrypted like botToken. Absent means a long-lived token, which is what
+  // every workspace had before rotation - see SlackWorkspaceReadService.readLiveWithToken.
+  @Prop()
+  botRefreshToken?: string;
+
+  // When botToken stops working. Only set alongside botRefreshToken.
+  @Prop({ type: Date })
+  botTokenExpiresAt?: Date;
+
   // The scopes the token actually carries. Slack grants what it grants, which is not always
   // what was asked for, and a missing scope shows up as a runtime error otherwise.
   @Prop()

@@ -74,6 +74,14 @@ export class SlackApiService {
 
   constructor(private readonly metrics: MetricsService) {}
 
+  /**
+   * Whether Slack still takes this token. Resolves when it does, throws SlackApiError - with the
+   * code that says why - when it does not.
+   */
+  public async authTest(token: string): Promise<void> {
+    await this.call('auth.test', token);
+  }
+
   /** Who a user token belongs to. The only reason we ask for a user token at all. */
   public async readIdentity(userToken: string): Promise<SlackIdentity> {
     const data = await this.call('users.identity', userToken);

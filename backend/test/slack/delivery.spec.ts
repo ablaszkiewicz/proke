@@ -1,7 +1,9 @@
+import { Logger } from '@nestjs/common';
 import { createHmac } from 'crypto';
 import * as nock from 'nock';
 import * as request from 'supertest';
 import { NotificationType } from '../../src/notifications/core/entities/notification-type.enum';
+import { TokenCipherService } from '../../src/shared/crypto/token-cipher.service';
 import { createTestApp } from '../utils/bootstrap';
 import { waitFor } from '../utils/wait-for';
 
@@ -588,6 +590,30 @@ describe('Slack delivery', () => {
       expect(workspace?.revokedAt).toBeTruthy();
     });
 
+    it('does not write a workspace off over a token it has since replaced', async () => {
+      // given - the token is renewed while a post made with the one before is still in flight
+      const { user } = await setupConnected({ dmChannelId: 'D0CACHED' });
+      nock('https://slack.com')
+        .post('/api/chat.postMessage')
+        .reply(function (_uri, _body, callback) {
+          bootstrap.models.slackWorkspaceModel
+            .updateOne({ teamId: TEAM_ID }, { $set: { botToken: 'xoxe.xoxb-renewed' } })
+            .then(
+              () => callback(null, [200, { ok: false, error: 'invalid_auth' }]),
+              (error) => callback(error, [500]),
+            );
+        });
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then - this one message is lost; the workspace, and every link into it, is not
+      expect(outcome).toEqual('failed');
+      const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
+      expect(workspace?.revokedAt).toBeFalsy();
+      expect(await bootstrap.models.slackLinkModel.countDocuments()).toEqual(1);
+    });
+
     it('drops the link when the person has left the workspace', async () => {
       // given
       const { user } = await setupConnected({ dmChannelId: 'D0CACHED' });
@@ -622,6 +648,126 @@ describe('Slack delivery', () => {
 
       const link = await bootstrap.models.slackLinkModel.findOne({ userId: user.id });
       expect(link?.dmChannelId).toEqual('D0FRESH');
+    });
+  });
+
+  describe('a bot token on Slack token rotation', () => {
+    const cipher = () => bootstrap.app.get(TokenCipherService);
+
+    /**
+     * A workspace whose bot token lasts twelve hours. Stored unencrypted, which the cipher
+     * reads back as-is - the specs above do the same with the long-lived token.
+     */
+    const setupRotating = async (expiresInMs: number) => {
+      const connected = await setupConnected({ dmChannelId: 'D0CACHED' });
+      await bootstrap.models.slackWorkspaceModel.updateOne(
+        { teamId: TEAM_ID },
+        {
+          $set: {
+            botToken: 'xoxe.xoxb-current',
+            botRefreshToken: 'xoxe-1-refresh',
+            botTokenExpiresAt: new Date(Date.now() + expiresInMs),
+          },
+        },
+      );
+
+      return connected;
+    };
+
+    const mockRefresh = (reply: object) =>
+      nock('https://slack.com')
+        .post(
+          '/api/oauth.v2.access',
+          (body) => body.grant_type === 'refresh_token' && body.refresh_token === 'xoxe-1-refresh',
+        )
+        .delay(30)
+        .reply(200, reply);
+
+    const renewed = {
+      ok: true,
+      access_token: 'xoxe.xoxb-renewed',
+      refresh_token: 'xoxe-2-refresh',
+      expires_in: 43200,
+    };
+
+    const mockPostWith = (token: string, times = 1) =>
+      nock('https://slack.com')
+        .post('/api/chat.postMessage')
+        .matchHeader('authorization', `Bearer ${token}`)
+        .times(times)
+        .reply(200, { ok: true });
+
+    it('renews a token close to running out before posting with it', async () => {
+      // given
+      const { user } = await setupRotating(5 * 60_000);
+      mockRefresh(renewed);
+      const post = mockPostWith('xoxe.xoxb-renewed');
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then
+      expect(outcome).toEqual('sent');
+      expect(post.isDone()).toBe(true);
+
+      const workspace = await bootstrap.models.slackWorkspaceModel
+        .findOne({ teamId: TEAM_ID })
+        .lean<any>()
+        .exec();
+      // Both stored, both encrypted - the refresh token most of all, since Slack has spent the
+      // one before it and this is now the only way to the next twelve hours.
+      expect(workspace.botRefreshToken).toMatch(/^v1\./);
+      expect(cipher().decrypt(workspace.botRefreshToken)).toEqual('xoxe-2-refresh');
+      expect(cipher().decrypt(workspace.botToken)).toEqual('xoxe.xoxb-renewed');
+      expect(workspace.botTokenExpiresAt.getTime()).toBeGreaterThan(Date.now() + 11 * 3600_000);
+    });
+
+    it('leaves a token with hours to go alone', async () => {
+      // given - no refresh is mocked, so asking for one would fail the post
+      const { user } = await setupRotating(6 * 3600_000);
+      const post = mockPostWith('xoxe.xoxb-current');
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then
+      expect(outcome).toEqual('sent');
+      expect(post.isDone()).toBe(true);
+    });
+
+    it('carries on with the current token when Slack will not renew it', async () => {
+      // given
+      const { user } = await setupRotating(5 * 60_000);
+      mockRefresh({ ok: false, error: 'invalid_refresh_token' });
+      const post = mockPostWith('xoxe.xoxb-current');
+
+      // when
+      const outcome = await delivery().deliver(user, notification());
+
+      // then - still good for five minutes, and the next read tries the renewal again
+      expect(outcome).toEqual('sent');
+      expect(post.isDone()).toBe(true);
+      const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
+      expect(workspace?.botRefreshToken).toEqual('xoxe-1-refresh');
+    });
+
+    it('renews once for a burst of pokes, not once per poke', async () => {
+      // given - one refresh mocked; a second would be unmatched, fall back to the old token,
+      // and find no post mocked for it
+      const { user } = await setupRotating(5 * 60_000);
+      const refresh = mockRefresh(renewed);
+      mockPostWith('xoxe.xoxb-renewed', 3);
+
+      // when
+      const outcomes = await Promise.all([
+        delivery().deliver(user, notification({ number: 1 })),
+        delivery().deliver(user, notification({ number: 2 })),
+        delivery().deliver(user, notification({ number: 3 })),
+      ]);
+
+      // then
+      expect(outcomes).toEqual(['sent', 'sent', 'sent']);
+      expect(refresh.isDone()).toBe(true);
     });
   });
 
@@ -743,8 +889,12 @@ describe('Slack delivery', () => {
     });
 
     it('revokes the workspace and drops its links when the bot token is revoked', async () => {
-      // given
+      // given - and Slack confirms the token on file is the one that died
       await setupConnected();
+      nock('https://slack.com')
+        .post('/api/auth.test')
+        .matchHeader('authorization', 'Bearer xoxb-workspace-token')
+        .reply(200, { ok: false, error: 'token_revoked' });
 
       // when
       const response = await send({
@@ -759,6 +909,66 @@ describe('Slack delivery', () => {
 
       const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
       expect(workspace?.revokedAt).toBeTruthy();
+    });
+
+    describe('a revoked bot token proke is no longer using', () => {
+      let logged: jest.SpyInstance;
+
+      beforeEach(() => {
+        logged = jest.spyOn(Logger.prototype, 'log');
+      });
+
+      afterEach(() => {
+        logged.mockRestore();
+      });
+
+      /** The handler is detached; this is the line it writes when it decides to do nothing. */
+      const ignored = () =>
+        waitFor(() =>
+          logged.mock.calls.some(([message]) => String(message).includes('still works')),
+        );
+
+      const revokeEvent = {
+        type: 'event_callback',
+        team_id: TEAM_ID,
+        event: { type: 'tokens_revoked', tokens: { oauth: [], bot: ['B0PROKE'] } },
+      };
+
+      it('keeps the workspace when the token on file still works', async () => {
+        // given - the long-lived token retired by the switch to rotation, say: Slack reports
+        // it dead, while the rotating token that replaced it is fine
+        await setupConnected();
+        const check = nock('https://slack.com')
+          .post('/api/auth.test')
+          .matchHeader('authorization', 'Bearer xoxb-workspace-token')
+          .reply(200, { ok: true, team_id: TEAM_ID });
+
+        // when
+        const response = await send(revokeEvent);
+
+        // then
+        expect(response.status).toEqual(200);
+        await ignored();
+        expect(check.isDone()).toBe(true);
+        expect(await bootstrap.models.slackLinkModel.countDocuments()).toEqual(1);
+
+        const workspace = await bootstrap.models.slackWorkspaceModel.findOne({ teamId: TEAM_ID });
+        expect(workspace?.revokedAt).toBeFalsy();
+      });
+
+      it('keeps the workspace when Slack cannot say either way', async () => {
+        // given - links deleted on a guess are gone for good; a workspace that really is dead
+        // is still found by the next poke into it
+        await setupConnected();
+        nock('https://slack.com').post('/api/auth.test').reply(503);
+
+        // when
+        await send(revokeEvent);
+
+        // then
+        await ignored();
+        expect(await bootstrap.models.slackLinkModel.countDocuments()).toEqual(1);
+      });
     });
 
     it('leaves the workspace alone when only the token of one member is revoked', async () => {

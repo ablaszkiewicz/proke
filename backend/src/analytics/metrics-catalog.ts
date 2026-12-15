@@ -213,6 +213,7 @@ export const SLACK_METHODS = [
   'conversations.open',
   'users.identity',
   'oauth.access',
+  'auth.test',
 ] as const;
 
 export type SlackMethod = (typeof SLACK_METHODS)[number] | 'other';

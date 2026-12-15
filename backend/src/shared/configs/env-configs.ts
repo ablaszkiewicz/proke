@@ -44,6 +44,14 @@ interface EnvConfig {
      * encrypts and can be reversed, that one only signs.
      */
     tokenEncryptionKey: string;
+    /**
+     * The key replacing tokenEncryptionKey, while a rotation is under way. Empty otherwise.
+     *
+     * Set, every value is written under it and stamped v2, and tokenEncryptionKey is left to
+     * read what was written before. Optional on purpose, unlike the key above: the code that
+     * reads both ships before this exists, and absent it behaves exactly as it did.
+     */
+    tokenEncryptionKeyV2: string;
   };
   // Read from GH_APP_* rather than GITHUB_APP_*: GitHub reserves the GITHUB_ prefix for Actions
   // secrets, so a deploy would otherwise have to rename them on the way in.
@@ -163,6 +171,8 @@ export function getEnvConfig(): EnvConfig {
       // returns an empty string when neither name is set, and an empty key must fall through
       // to the development default rather than be handed to createHash as a real one.
       tokenEncryptionKey: readTokenEncryptionKey() || DEVELOPMENT_SECRETS.tokenEncryptionKey,
+      // No development default: empty is the supported "no rotation under way" state.
+      tokenEncryptionKeyV2: process.env.TOKEN_ENCRYPTION_KEY_V2 ?? '',
     },
     posthog: {
       apiKey: process.env.POSTHOG_API_KEY ?? '',

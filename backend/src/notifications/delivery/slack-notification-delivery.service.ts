@@ -315,7 +315,7 @@ export class SlackNotificationDeliveryService {
         sent: reference ? { ...reference, teamId: link.teamId } : undefined,
       };
     } catch (error) {
-      const outcome = await this.handleFailure(link, error);
+      const outcome = await this.handleFailure(link, error, workspace.botToken);
 
       // Only reachable once Slack has actually been asked and said no, which is what separates
       // this from the two quiet returns above. Note that `workspace-missing` means something
@@ -417,9 +417,11 @@ export class SlackNotificationDeliveryService {
     return reference;
   }
 
+  /** `botToken` is the one that was refused - see markRevokedIfStill for why that matters. */
   private async handleFailure(
     link: SlackLinkNormalized,
     error: unknown,
+    botToken: string,
   ): Promise<SlackDeliveryOutcome> {
     if (!(error instanceof SlackApiError)) {
       this.logger.error(`Slack delivery failed for user ${link.userId}: ${error}`);
@@ -427,12 +429,21 @@ export class SlackNotificationDeliveryService {
     }
 
     if (SLACK_DEAD_WORKSPACE_CODES.includes(error.code)) {
-      this.logger.warn(
-        `Slack workspace ${link.teamId} rejected our token (${error.code}); marking it revoked`,
-      );
-      await this.workspaceWriteService.markRevoked(link.teamId);
+      if (await this.workspaceWriteService.markRevokedIfStill(link.teamId, botToken)) {
+        this.logger.warn(
+          `Slack workspace ${link.teamId} rejected our token (${error.code}); marked it revoked`,
+        );
 
-      return 'workspace-missing';
+        return 'workspace-missing';
+      }
+
+      // Refused, but no longer the token on file: it was renewed while this was in flight. The
+      // workspace is fine, and this one message is what was lost.
+      this.logger.warn(
+        `Slack workspace ${link.teamId} refused a token it has since replaced (${error.code})`,
+      );
+
+      return 'failed';
     }
 
     if (SLACK_DEAD_LINK_CODES.includes(error.code)) {

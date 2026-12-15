@@ -238,6 +238,65 @@ describe('Slack connection', () => {
       expect(workspace?.botToken).not.toContain('xoxb-');
     });
 
+    it('keeps the refresh token an install comes with once token rotation is on', async () => {
+      // given - with rotation on, the bot token lasts twelve hours and comes with its renewal
+      const { token } = await bootstrap.utils.authUtils.setupUser();
+      const state = await stateFor(token);
+      mockExchange({
+        access_token: 'xoxe.xoxb-rotating',
+        refresh_token: 'xoxe-1-refresh',
+        expires_in: 43200,
+        bot_user_id: 'B0PROKE',
+        authed_user: { id: 'U0ADA', access_token: 'xoxp-user' },
+      });
+      mockIdentity('U0ADA', 'ada');
+      mockDirectMessage();
+
+      // when
+      await connect(token, state);
+
+      // then
+      const workspace = await bootstrap.models.slackWorkspaceModel
+        .findOne({ teamId: TEAM.id })
+        .lean<any>()
+        .exec();
+      expect(workspace.botRefreshToken).toMatch(/^v1\./);
+      expect(workspace.botRefreshToken).not.toContain('xoxe-1-refresh');
+      expect(workspace.botTokenExpiresAt.getTime()).toBeGreaterThan(Date.now() + 11 * 3600_000);
+    });
+
+    it('forgets an old refresh token when the new install has none', async () => {
+      // given - a rotating install, replaced by one with a long-lived token
+      const { token } = await bootstrap.utils.authUtils.setupUser();
+      await bootstrap.models.slackWorkspaceModel.create({
+        teamId: TEAM.id,
+        teamName: 'Acme',
+        botUserId: 'B0PROKE',
+        botToken: 'xoxe.xoxb-old',
+        botRefreshToken: 'xoxe-old-refresh',
+        botTokenExpiresAt: new Date(Date.now() + 60_000),
+      });
+      const state = await stateFor(token);
+      mockExchange({
+        access_token: 'xoxb-long-lived',
+        bot_user_id: 'B0PROKE',
+        authed_user: { id: 'U0ADA', access_token: 'xoxp-user' },
+      });
+      mockIdentity('U0ADA', 'ada');
+      mockDirectMessage();
+
+      // when
+      await connect(token, state);
+
+      // then - left behind, it would be used to renew the old install over the new one
+      const workspace = await bootstrap.models.slackWorkspaceModel
+        .findOne({ teamId: TEAM.id })
+        .lean<any>()
+        .exec();
+      expect(workspace.botRefreshToken).toBeUndefined();
+      expect(workspace.botTokenExpiresAt).toBeUndefined();
+    });
+
     it('brings a revoked workspace back to life', async () => {
       // given - proke was uninstalled here at some point
       const { token } = await bootstrap.utils.authUtils.setupUser();

@@ -122,6 +122,8 @@ export class SlackService {
         botUserId: result.botUserId,
         botToken: result.botToken,
         botScopes: result.botScopes,
+        botRefreshToken: result.botRefreshToken,
+        botTokenExpiresAt: result.botTokenExpiresAt,
         installedByUserId: userId,
       });
 
